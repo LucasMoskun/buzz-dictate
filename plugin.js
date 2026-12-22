@@ -5,6 +5,9 @@
 //   - OpenAI, live: Buzz owns the microphone and this plugin's speech provider
 //     answers Buzz's WebRTC offer with an OpenAI Realtime transcription
 //     session. Words appear while you talk.
+//   - OpenAI, after you stop: the plugin records, and when you stop it opens
+//     the same kind of session and pushes the recording through its data
+//     channel.
 //   - Groq, Google Gemini, Deepgram, or whisper.cpp on this computer: the
 //     plugin records, and when you stop it sends the recording to the engine
 //     and types what comes back.
@@ -21,6 +24,15 @@ const PROVIDER_ID = "openai";
 const SECRETS_URL = "https://api.openai.com/v1/realtime/client_secrets";
 const CALLS_URL = "https://api.openai.com/v1/realtime/calls";
 const LIVE_MODEL = "gpt-live-transcribe";
+/** For a finished recording: OpenAI's model that writes after it has heard it all. */
+const PUSH_MODEL = "gpt-transcribe";
+const PUSH_RATE = 24000;
+/** One commit of pushed sound; a much longer one comes back cut short. */
+const PUSH_PIECE_SECONDS = 45;
+/** Base64 characters in one data channel message. */
+const PUSH_MESSAGE = 32000;
+const COMPLETED = "conversation.item.input_audio_transcription.completed";
+const FAILED = "conversation.item.input_audio_transcription.failed";
 const GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions";
 const GROQ_MODEL = "whisper-large-v3-turbo";
 const GOOGLE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
@@ -62,6 +74,14 @@ const ENGINES = [
     slot: "openai",
     keyLabel: "OpenAI",
     about: "Words appear while you talk.",
+  },
+  {
+    id: "openai",
+    label: "OpenAI, after you stop",
+    kind: "record",
+    slot: "openai",
+    keyLabel: "OpenAI",
+    about: "Starts at once. Talk, stop, and the text appears.",
   },
   {
     id: "groq",
@@ -195,17 +215,18 @@ function wordLine(hints, max = 600) {
 // ------------------------------------------------------------- OpenAI (live)
 
 /** The body for OpenAI's client secret call. */
-function sessionBody({ delay, hints }) {
-  const transcription = { model: LIVE_MODEL };
-  if (DELAYS.includes(delay)) transcription.delay = delay;
+function sessionBody({ delay, hints, pushed }) {
+  const transcription = { model: pushed ? PUSH_MODEL : LIVE_MODEL };
+  // Only the live model takes a delay.
+  if (!pushed && DELAYS.includes(delay)) transcription.delay = delay;
   if (hints?.prompt) transcription.prompt = hints.prompt;
   if (hints?.keywords?.length) transcription.keywords = hints.keywords;
+  const input = { transcription, turn_detection: null };
+  // Pushed sound is raw samples, so the session is told their rate.
+  if (pushed) input.format = { type: "audio/pcm", rate: PUSH_RATE };
   return JSON.stringify({
     expires_after: { anchor: "created_at", seconds: 60 },
-    session: {
-      type: "transcription",
-      audio: { input: { transcription, turn_detection: null } },
-    },
+    session: { type: "transcription", audio: { input } },
   });
 }
 
@@ -217,7 +238,7 @@ function failureFor(status) {
 }
 
 /** Answers Buzz's offer through OpenAI. `request` is `ctx.host.request`. */
-async function connectOpenAI({ request, offer, delay, hints, timeoutMs, signal }) {
+async function connectOpenAI({ request, offer, delay, hints, pushed, timeoutMs, signal }) {
   const budget = Math.max(3000, Math.min(Number(timeoutMs) || 20000, 20000) - 1000);
   const mint = (body) =>
     request({
@@ -228,10 +249,10 @@ async function connectOpenAI({ request, offer, delay, hints, timeoutMs, signal }
       secretSlot: "openai",
       timeoutMs: budget,
     });
-  let minted = await mint(sessionBody({ delay, hints }));
+  let minted = await mint(sessionBody({ delay, hints, pushed }));
   // A keyword or prompt the model refuses rejects the whole session: try once
   // more with nothing but the model.
-  if (minted.status === 400 && !signal?.aborted) minted = await mint(sessionBody({}));
+  if (minted.status === 400 && !signal?.aborted) minted = await mint(sessionBody({ pushed }));
   if (signal?.aborted) return { outcome: "failed", reason: "timeout" };
   if (minted.status < 200 || minted.status >= 300)
     return { outcome: "failed", reason: failureFor(minted.status) };
@@ -358,6 +379,17 @@ function encodeWav(samples, rate) {
   return bytes;
 }
 
+/** Samples as 16-bit numbers, low byte first. */
+function pcm16(samples) {
+  const bytes = new Uint8Array(samples.length * 2);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < samples.length; i += 1) {
+    const value = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(i * 2, value < 0 ? value * 0x8000 : value * 0x7fff, true);
+  }
+  return bytes;
+}
+
 function toBase64(bytes) {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 0x8000)
@@ -369,6 +401,109 @@ function toBase64(bytes) {
 function baseMime(type) {
   const base = String(type ?? "").split(";")[0].trim().toLowerCase();
   return /^audio\/[a-z0-9.+-]+$/.test(base) ? base : "audio/webm";
+}
+
+// ------------------------------------------------- OpenAI (after you stop)
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new DictateError(message)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+/** A Realtime transcription call with no microphone on it: `{ peer, channel }`
+ * once its data channel is open. Uses the same saved key as the live engine. */
+async function openPushSession({ request, hints }) {
+  if (typeof RTCPeerConnection === "undefined")
+    throw new DictateError("This version of Buzz can’t reach OpenAI this way.");
+  const peer = new RTCPeerConnection();
+  try {
+    peer.addTransceiver("audio", { direction: "sendonly" });
+    const channel = peer.createDataChannel("oai-events");
+    const opened = new Promise((resolve, reject) => {
+      channel.addEventListener("open", resolve);
+      channel.addEventListener("close", () => reject(new Error("closed")));
+    });
+    opened.catch(() => undefined);
+    const offer = await peer.createOffer();
+    await peer.setLocalDescription(offer);
+    let answer;
+    try {
+      answer = await connectOpenAI({ request, offer: offer.sdp, hints, pushed: true });
+    } catch {
+      throw new DictateError("Couldn’t reach OpenAI. Check its key in Settings → Dictate.");
+    }
+    if (answer.outcome !== "answered") {
+      if (answer.reason === "unauthorized") throw new DictateError(problemFor("OpenAI", 401));
+      if (answer.reason === "rate_limited") throw new DictateError(problemFor("OpenAI", 429));
+      throw new DictateError("OpenAI had a problem starting.");
+    }
+    await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+    await withTimeout(opened, 15000, "Couldn’t reach OpenAI.");
+    return { peer, channel };
+  } catch (error) {
+    peer.close();
+    throw error instanceof DictateError ? error : new DictateError("Couldn’t reach OpenAI.");
+  }
+}
+
+/** Pushes `pieces` (16-bit samples) through an open session, one commit each,
+ * and returns their text in order. */
+async function pushToOpenAI({ session, pieces }) {
+  const { channel } = session;
+  const order = [];
+  const texts = new Map();
+  let settled = 0;
+  let finish;
+  let fail;
+  const all = new Promise((resolve, reject) => {
+    finish = resolve;
+    fail = reject;
+  });
+  all.catch(() => undefined);
+  channel.addEventListener("message", (message) => {
+    const event = parseJson(message.data);
+    if (!event || typeof event.type !== "string") return;
+    if (event.type === "input_audio_buffer.committed") order.push(event.item_id);
+    else if (event.type === COMPLETED) {
+      texts.set(event.item_id, typeof event.transcript === "string" ? event.transcript : "");
+      settled += 1;
+    } else if (event.type === FAILED) settled += 1;
+    else if (event.type === "error") {
+      // A commit with too little sound is answered with an error and no item.
+      if (event.error?.code === "input_audio_buffer_commit_empty") settled += 1;
+      else fail(new DictateError("OpenAI had a problem with that recording."));
+    }
+    if (settled >= pieces.length) finish();
+  });
+  channel.addEventListener("close", () =>
+    fail(new DictateError("OpenAI hung up before the text was ready.")),
+  );
+  try {
+    for (const piece of pieces) {
+      const text = toBase64(piece);
+      for (let at = 0; at < text.length; at += PUSH_MESSAGE) {
+        while (channel.bufferedAmount > 1024 * 1024)
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        channel.send(
+          JSON.stringify({
+            type: "input_audio_buffer.append",
+            audio: text.slice(at, at + PUSH_MESSAGE),
+          }),
+        );
+      }
+      channel.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+    }
+  } catch {
+    throw new DictateError("OpenAI hung up before the text was ready.");
+  }
+  await withTimeout(all, 30000 + pieces.length * 30000, "OpenAI took too long.");
+  return order
+    .map((id) => (texts.get(id) ?? "").trim())
+    .filter(Boolean)
+    .join(" ");
 }
 
 // ----------------------------------------------------- engines that take a file
@@ -601,8 +736,17 @@ async function transcribeLocal({ spawn, wav, model, hints, timeoutMs = 180000 })
 }
 
 /** A finished recording to text with `engineId`. `decode` turns the recorded
- * file into samples; `host` is `ctx.host`. */
-async function transcribeRecording({ engineId, recording, hints, host, localModel, decode }) {
+ * file into samples; `host` is `ctx.host`; `prepared` is an OpenAI session
+ * opened while the person was still talking, which this closes. */
+async function transcribeRecording(input) {
+  try {
+    return await transcribeWith(input);
+  } finally {
+    void input.prepared?.then((session) => session.peer.close()).catch(() => undefined);
+  }
+}
+
+async function transcribeWith({ engineId, recording, hints, host, localModel, decode, prepared }) {
   const request = (input) => host.request(input);
   const { bytes, mime } = recording;
   if (!bytes?.length) return "";
@@ -623,14 +767,38 @@ async function transcribeRecording({ engineId, recording, hints, host, localMode
   if (engineId === "groq" && bytes.length <= GROQ_MAX_BYTES)
     return transcribeGroq({ request, bytes, mime, hints });
   if (engineId === "deepgram" && bytes.length <= DEEPGRAM_MAX_BYTES) return viaDeepgram(bytes, mime);
-  let sound;
+  let mono;
+  let rate;
   try {
     const decoded = await decode(bytes);
-    sound = resample(toMono(decoded.channels), decoded.sampleRate, SPEECH_RATE);
+    mono = toMono(decoded.channels);
+    rate = decoded.sampleRate;
   } catch {
     throw new DictateError("Couldn’t read the recording.");
   }
-  if (isSilent(sound)) return "";
+  if (isSilent(mono)) return "";
+  if (engineId === "openai") {
+    const samples = resample(mono, rate, PUSH_RATE);
+    const pieces = [];
+    for (const [start, end] of splitSpeech(samples, PUSH_RATE, PUSH_PIECE_SECONDS, 10)) {
+      const piece = samples.subarray(start, end);
+      // Too short or too quiet to hold a word.
+      if (end - start < PUSH_RATE / 5 || isSilent(piece)) continue;
+      pieces.push(pcm16(piece));
+    }
+    if (!pieces.length) return "";
+    let session = await prepared?.catch(() => undefined);
+    if (session?.channel.readyState !== "open") {
+      session?.peer.close();
+      session = await openPushSession({ request, hints });
+    }
+    try {
+      return await pushToOpenAI({ session, pieces });
+    } finally {
+      session.peer.close();
+    }
+  }
+  const sound = resample(mono, rate, SPEECH_RATE);
   if (engineId === "local")
     return transcribeLocal({
       spawn: host.spawn ? (id, options) => host.spawn(id, options) : undefined,
@@ -1252,6 +1420,12 @@ export function apply(ctx) {
         return;
       }
       const hints = gatherHints(latest.current);
+      // OpenAI: open the call while the person talks, so the text comes sooner.
+      const prepared =
+        engine.id === "openai"
+          ? openPushSession({ request: (input) => ctx.host.request(input), hints })
+          : undefined;
+      prepared?.catch(() => undefined);
       const began = Date.now();
       setSeconds(0);
       const clock = setInterval(() => {
@@ -1273,6 +1447,7 @@ export function apply(ctx) {
               host: ctx.host,
               localModel: settings.localModel,
               decode: decodeRecording,
+              prepared,
             })
           ).trim();
           if (text) deliver(text);
@@ -1292,6 +1467,7 @@ export function apply(ctx) {
         clearInterval(clock);
         clearTimeout(token.limit);
         recorder.cancel();
+        void prepared?.then((session) => session.peer.close()).catch(() => undefined);
       };
       token.limit = setTimeout(() => void finish(), MAX_LISTEN_MS);
       setState("recording");

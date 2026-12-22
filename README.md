@@ -20,7 +20,8 @@ A Buzz plugin runs with the same reach as Buzz itself, with no sandbox. Read `pl
 
 | Engine | What you need | How it feels |
 | --- | --- | --- |
-| OpenAI, live | An OpenAI API key | Words appear while you talk. Stops by itself after three seconds of silence. |
+| OpenAI, live | An OpenAI API key | Words appear while you talk. Stops by itself after three seconds of silence. Takes a moment to start. |
+| OpenAI, after you stop | The same OpenAI API key | Starts at once. Talk, click to finish, and the text appears a few seconds later. |
 | Groq | A Groq API key | Talk, click to finish, and the text appears in under a second. |
 | Google Gemini | A Gemini API key from Google AI Studio | Talk, click to finish, and the text appears in a few seconds. |
 | Deepgram | A Deepgram API key with the **Member** role | Talk, click to finish, and the text appears in under a second. English. |
@@ -61,7 +62,7 @@ Engines differ in how well they use the list. In our tests OpenAI, Groq and Gemi
 - Your voice goes to the engine you picked while you dictate, and nowhere else. With the local model it stays on your computer.
 - The word list above goes to the same engine with each dictation.
 - Your API keys are kept in Buzz's own key store. The plugin never reads one. It asks Buzz to make the request, and Buzz adds the key:
-  - OpenAI: Buzz requests a 60-second session key, and the call uses that.
+  - OpenAI (both engines): Buzz requests a 60-second session key, and the call uses that.
   - Groq and Gemini: Buzz sends the recording with the key attached.
   - Deepgram: Buzz requests a two-minute pass, and the recording goes with that.
 - The hosts it reaches are `api.openai.com`, `api.groq.com`, `generativelanguage.googleapis.com` and `api.deepgram.com`, each only when its engine is the one you picked.
@@ -77,6 +78,7 @@ For **OpenAI, live** it registers a speech provider. Buzz makes a WebRTC offer; 
 
 For **every other engine** the plugin records the microphone itself, the same way Buzz's voice notes do, and sends the recording when you click to finish:
 
+- OpenAI, after you stop: the same Realtime session as the live engine, with `gpt-transcribe` and no microphone on it. The call opens while you talk; when you click to finish, the recording goes through the call's data channel (`input_audio_buffer.append`, then `commit`) in pieces of at most 45 seconds. OpenAI's file upload endpoint is not used, because a saved key cannot be attached to a file upload.
 - A request made with a saved key can carry about 1 MB. A short recording goes as recorded, in one request. A longer one is cut in pauses into pieces of at most 20 seconds, and the pieces are sent one after another.
 - Groq: `POST /openai/v1/audio/transcriptions` with `whisper-large-v3-turbo`.
 - Gemini: the OpenAI-compatible `POST /v1beta/openai/chat/completions` with `gemini-flash-latest`, which takes the key as a bearer token.

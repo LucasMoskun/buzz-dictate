@@ -1,0 +1,21 @@
+{
+  "id": "cool.nilor.dictate",
+  "name": "Dictate",
+  "apiVersion": 1,
+  "description": "Talk, and your words are typed into the message box as text. Uses your own OpenAI key.",
+  "discovery": { "category": "messaging", "tags": ["messaging"] },
+  "host": {
+    "networkOrigins": ["https://api.openai.com"],
+    "secrets": [
+      {
+        "id": "openai",
+        "label": "OpenAI API key",
+        "origins": ["https://api.openai.com"],
+        "header": "Authorization",
+        "scheme": "Bearer",
+        "methods": ["POST"],
+        "pathPrefixes": ["/v1/realtime/"]
+      }
+    ]
+  }
+}

@@ -2,19 +2,91 @@
   "id": "cool.nilor.dictate",
   "name": "Dictate",
   "apiVersion": 1,
-  "description": "Talk, and your words are typed into the message box as text. Uses your own OpenAI key.",
-  "discovery": { "category": "messaging", "tags": ["messaging"] },
+  "description": "Talk, and your words are typed into the message box as text. Pick the engine: OpenAI, Groq, Google Gemini, Deepgram, or a model on your own computer.",
+  "discovery": {
+    "category": "messaging",
+    "tags": [
+      "messaging"
+    ]
+  },
   "host": {
-    "networkOrigins": ["https://api.openai.com"],
+    "networkOrigins": [
+      "https://api.openai.com",
+      "https://api.groq.com",
+      "https://generativelanguage.googleapis.com",
+      "https://api.deepgram.com"
+    ],
     "secrets": [
       {
         "id": "openai",
         "label": "OpenAI API key",
-        "origins": ["https://api.openai.com"],
+        "origins": [
+          "https://api.openai.com"
+        ],
         "header": "Authorization",
         "scheme": "Bearer",
-        "methods": ["POST"],
-        "pathPrefixes": ["/v1/realtime/"]
+        "methods": [
+          "POST"
+        ],
+        "pathPrefixes": [
+          "/v1/realtime/"
+        ]
+      },
+      {
+        "id": "groq",
+        "label": "Groq API key",
+        "origins": [
+          "https://api.groq.com"
+        ],
+        "header": "Authorization",
+        "scheme": "Bearer",
+        "methods": [
+          "POST"
+        ],
+        "pathPrefixes": [
+          "/openai/v1/audio/"
+        ]
+      },
+      {
+        "id": "google",
+        "label": "Google Gemini API key",
+        "origins": [
+          "https://generativelanguage.googleapis.com"
+        ],
+        "header": "Authorization",
+        "scheme": "Bearer",
+        "methods": [
+          "POST"
+        ],
+        "pathPrefixes": [
+          "/v1beta/openai/chat/"
+        ]
+      },
+      {
+        "id": "deepgram",
+        "label": "Deepgram API key (Member role)",
+        "origins": [
+          "https://api.deepgram.com"
+        ],
+        "header": "Authorization",
+        "scheme": "Token",
+        "methods": [
+          "POST"
+        ],
+        "pathPrefixes": [
+          "/v1/auth/"
+        ]
+      }
+    ],
+    "processes": [
+      {
+        "id": "whisper",
+        "program": "sh",
+        "args": [
+          "-c",
+          "m=\"$1\"; p=\"$2\"; case \"$m\" in \"~/\"*) m=\"$HOME/${m#??}\";; esac; b=$(command -v whisper-cli || command -v whisper-cpp) || { echo \"dictate: whisper.cpp not found\" >&2; exit 71; }; [ -f \"$m\" ] || { echo \"dictate: model file not found\" >&2; exit 72; }; d=$(mktemp -d) || exit 70; trap 'rm -rf \"$d\"' EXIT; base64 --decode > \"$d/a.wav\" || exit 74; \"$b\" -m \"$m\" -f \"$d/a.wav\" -np -nt -l auto --prompt \"$p\" 2> \"$d/err\" || { tail -n 3 \"$d/err\" >&2; exit 73; }",
+          "dictate-whisper"
+        ]
       }
     ]
   }

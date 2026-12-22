@@ -2,9 +2,9 @@
 //
 // One button in the message box toolbar, and a choice of engines:
 //
-//   - OpenAI, live: Buzz owns the microphone and this plugin's speech provider
-//     answers Buzz's WebRTC offer with an OpenAI Realtime transcription
-//     session. Words appear while you talk.
+//   - OpenAI, live: the plugin opens an OpenAI Realtime transcription session
+//     with the microphone on it. Words appear while you talk, and it ends
+//     when you press again or stay quiet for as long as you chose in Settings.
 //   - OpenAI, after you stop: the plugin records, and when you stop it opens
 //     the same kind of session and pushes the recording through its data
 //     channel.
@@ -31,7 +31,11 @@ const PUSH_RATE = 24000;
 const PUSH_PIECE_SECONDS = 45;
 /** Base64 characters in one data channel message. */
 const PUSH_MESSAGE = 32000;
+const DELTA = "conversation.item.input_audio_transcription.delta";
 const COMPLETED = "conversation.item.input_audio_transcription.completed";
+const COMMITTED = "input_audio_buffer.committed";
+/** The answer to a commit with nothing new to transcribe; harmless. */
+const COMMIT_EMPTY = "input_audio_buffer_commit_empty";
 const FAILED = "conversation.item.input_audio_transcription.failed";
 const GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions";
 const GROQ_MODEL = "whisper-large-v3-turbo";
@@ -45,9 +49,31 @@ const LOCAL_PROCESS = "whisper";
 const DEFAULT_LOCAL_MODEL = "~/whisper-models/ggml-large-v3-turbo-q5_0.bin";
 const SETTINGS_KEY = "cool.nilor.dictate.settings.v1";
 const DEFAULT_WORDS = "Buzz";
+/** Getting ready is amber; red is kept for when the microphone is heard. */
+const STARTING_COLOR = "#e0a100";
+const HEARING_COLOR = "#e5484d";
 const DELAYS = ["minimal", "low", "medium", "high", "xhigh"];
 /** A forgotten microphone stops after this long. */
 const MAX_LISTEN_MS = 5 * 60 * 1000;
+/** Live: how many seconds of quiet end the dictation. 0 = only the button. */
+const QUIET_CHOICES = [3, 10, 30, 0];
+const DEFAULT_QUIET_SECONDS = 10;
+/** Live: words that stop coming this long have paused; their sound is
+ * committed, which settles them. The longer one is for a `high` or `xhigh`
+ * delay, where the model sends words in bursts. */
+const LIVE_PAUSE_MS = 800;
+const LIVE_LONG_PAUSE_MS = 1600;
+/** Live timing. Words come seconds after the speech they belong to (about six
+ * after a pause), so quiet is judged by the microphone's level as well:
+ *   firstWordMs  with a quiet limit, at least this long to say the first word
+ *   noiseMs      sound that brings no words this long past the limit is noise
+ *   lagMs        added to the limit when the level can't be read
+ *   pollMs       how often quiet is checked */
+const LIVE_TIMING = { firstWordMs: 8000, noiseMs: 10000, lagMs: 6000, pollMs: 200 };
+/** Live: a microphone level above this is sound (0 to 1, root mean square). */
+const LIVE_SOUND_FLOOR = 0.015;
+/** Live: how long an ending waits for the last words. */
+const LIVE_FINAL_MS = 3000;
 const MAX_KEYWORDS = 60;
 const MAX_AUTO_KEYWORDS = 30;
 /** What the engines hear: 16 kHz, one channel. */
@@ -275,6 +301,309 @@ async function connectOpenAI({ request, offer, delay, hints, pushed, timeoutMs, 
   if (typeof call.body !== "string" || !call.body.trimStart().startsWith("v="))
     return { outcome: "failed", reason: "invalid_response" };
   return { outcome: "answered", sdp: call.body };
+}
+
+/** The transcript as Realtime items, in the order they started. Deltas add to
+ * their item; `completed` replaces it with the final text. */
+function liveItems() {
+  const items = [];
+  const item = (id = "") => {
+    const found = items.find((each) => each.id === id);
+    if (found) return found;
+    const next = { id, text: "", done: false };
+    items.push(next);
+    return next;
+  };
+  return {
+    /** Applies one event; true when it changed the words. */
+    apply(event) {
+      if (event.type === COMMITTED) {
+        item(event.item_id);
+        return false;
+      }
+      if (event.type === DELTA) {
+        const target = item(event.item_id);
+        if (target.done || !event.delta) return false;
+        target.text += event.delta;
+        return true;
+      }
+      if (event.type === COMPLETED) {
+        const target = item(event.item_id);
+        target.text = event.transcript ?? target.text;
+        target.done = true;
+        return true;
+      }
+      return false;
+    },
+    text: () =>
+      items
+        .map((each) => each.text.trim())
+        .filter(Boolean)
+        .join(" "),
+    settled: () => items.every((each) => each.done),
+  };
+}
+
+/** Reads how loud a microphone stream is. Undefined where that isn't possible. */
+function soundMeter(stream) {
+  try {
+    const Context = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+    if (!Context) return undefined;
+    const audio = new Context();
+    const source = audio.createMediaStreamSource(stream);
+    const analyser = audio.createAnalyser();
+    analyser.fftSize = 2048;
+    source.connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    void audio.resume?.()?.catch?.(() => undefined);
+    return {
+      /** False while the browser keeps the meter from running. */
+      working: () => audio.state === "running",
+      loud() {
+        analyser.getFloatTimeDomainData(samples);
+        let sum = 0;
+        for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
+        return Math.sqrt(sum / samples.length) > LIVE_SOUND_FLOOR;
+      },
+      close() {
+        try {
+          source.disconnect();
+          void audio.close()?.catch?.(() => undefined);
+        } catch {
+          // Already closed.
+        }
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * One live dictation: the microphone on an OpenAI Realtime transcription call.
+ * It ends when the caller stops it, or by itself after `quietMs` with no sound
+ * at the microphone and no new words (0 = never by itself). `onEnd(text)` comes once unless cancelled;
+ * the text is empty when nothing was heard. `onError(message)` comes before it
+ * when the call failed. `onState` gets "starting", "listening", "writing"
+ * (the microphone is off and the last words are coming), then "idle".
+ * Returns `{ stop, cancel }`.
+ */
+function listenLive({
+  request,
+  hints,
+  delay,
+  quietMs,
+  timing,
+  onText,
+  onEnd,
+  onError,
+  onState,
+}) {
+  const { firstWordMs, noiseMs, lagMs, pollMs } = { ...LIVE_TIMING, ...timing };
+  const items = liveItems();
+  const pauseMs = delay === "high" || delay === "xhigh" ? LIVE_LONG_PAUSE_MS : LIVE_PAUSE_MS;
+  const abort = new AbortController();
+  let stream;
+  let peer;
+  let channel;
+  let ended = false;
+  let ending = false;
+  let text = "";
+  let timer;
+  let pause;
+  let poll;
+  let meter;
+  /** When words last arrived, and when the microphone last carried sound. */
+  let lastWords = 0;
+  let lastSound = 0;
+  /** Words arrived since the last commit; sound did. */
+  let uncommitted = false;
+  let unsentSound = false;
+  /** Commits OpenAI has not answered yet. */
+  let unanswered = 0;
+  const wait = (ms, then) => {
+    clearTimeout(timer);
+    timer = setTimeout(then, ms);
+  };
+  /** Commits the sound sent since the last commit: only once words arrived,
+   * so quiet is not sent for transcription, unless `always`. */
+  const commit = (always = false) => {
+    if (channel?.readyState !== "open" || !(always || uncommitted)) return;
+    uncommitted = false;
+    unsentSound = false;
+    unanswered += 1;
+    channel.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+  };
+  const stopMicrophone = () => {
+    for (const track of stream?.getTracks() ?? []) track.stop();
+  };
+  const close = (report) => {
+    if (ended) return;
+    ended = true;
+    clearTimeout(timer);
+    clearTimeout(pause);
+    clearInterval(poll);
+    meter?.close();
+    abort.abort();
+    try {
+      channel?.close();
+      peer?.close();
+    } catch {
+      // Already closed.
+    }
+    stopMicrophone();
+    onState?.("idle");
+    if (report) onEnd(text.trim());
+  };
+  const settle = () => {
+    if (ending && unanswered <= 0 && items.settled()) close(true);
+  };
+  /** Ends once the last words are in. A stop commits even before the first
+   * word, so speech cut short still counts. */
+  const end = (stopped) => {
+    if (ended || ending) return;
+    // Stopped before the call was up: nothing was heard, so say nothing.
+    if (channel?.readyState !== "open") return close(false);
+    ending = true;
+    clearTimeout(pause);
+    clearInterval(poll);
+    stopMicrophone();
+    onState?.("writing");
+    // Sound since the last commit may be words that have not come back yet.
+    commit(stopped || unsentSound);
+    wait(LIVE_FINAL_MS, () => close(true));
+    settle();
+  };
+  /** Ends by itself after the quiet limit: no new words, and no sound either.
+   * Sound that brings no words for `noiseMs` longer is a noisy room. */
+  const checkQuiet = () => {
+    if (ended || ending) return;
+    const now = Date.now();
+    const metered = Boolean(meter?.working());
+    if (metered && meter.loud()) {
+      lastSound = now;
+      unsentSound = true;
+    }
+    if (!(quietMs > 0)) return;
+    const limit = (text ? quietMs : Math.max(quietMs, firstWordMs)) + (metered ? 0 : lagMs);
+    const sinceWords = now - lastWords;
+    if (sinceWords < limit) return;
+    if (now - lastSound >= limit || sinceWords >= limit + noiseMs) end(false);
+  };
+  /** A failure keeps what was already heard. */
+  const fail = (message) => {
+    if (ended) return;
+    onError?.(message);
+    close(Boolean(text.trim()));
+  };
+  const heard = () => {
+    const next = items.text();
+    if (next === text) return;
+    text = next;
+    onText?.(text);
+    if (ending || ended) return;
+    lastWords = Date.now();
+    clearTimeout(pause);
+    pause = setTimeout(() => commit(), pauseMs);
+  };
+  const receive = (event) => {
+    if (event.type === "error" && event.error?.code === COMMIT_EMPTY) {
+      unanswered -= 1;
+      return settle();
+    }
+    if (event.type === "error" || event.type === FAILED)
+      return fail("OpenAI had a problem while listening.");
+    if (event.type === COMMITTED) unanswered -= 1;
+    if (items.apply(event)) {
+      if (event.type === DELTA) uncommitted = true;
+      heard();
+    }
+    settle();
+  };
+  onState?.("starting");
+  void (async () => {
+    try {
+      const media = globalThis.navigator?.mediaDevices;
+      if (!media?.getUserMedia || typeof RTCPeerConnection === "undefined")
+        return fail("Live dictation isn’t available here.");
+      // The offer needs no microphone: asking for it and calling OpenAI run
+      // side by side, so listening starts sooner.
+      const connection = new RTCPeerConnection();
+      peer = connection;
+      connection.onconnectionstatechange = () => {
+        if (connection.connectionState === "failed") fail("The call to OpenAI dropped.");
+      };
+      const sender = connection.addTransceiver("audio").sender;
+      channel = connection.createDataChannel("oai-events");
+      // Words arrive here, so listening starts once it opens.
+      channel.addEventListener("open", () => {
+        if (ended) return;
+        onState?.("listening");
+        lastWords = Date.now();
+        lastSound = lastWords;
+        poll = setInterval(checkQuiet, pollMs);
+      });
+      channel.addEventListener("message", (message) => {
+        if (ended) return;
+        let event;
+        try {
+          event = JSON.parse(String(message.data));
+        } catch {
+          return;
+        }
+        if (event && typeof event === "object") receive(event);
+      });
+      // OpenAI hangs up at its own call limit: keep what was heard.
+      channel.addEventListener("close", () => close(true));
+      const offer = await connection.createOffer();
+      if (ended) return;
+      await connection.setLocalDescription(offer);
+      if (ended) return;
+      let denied = false;
+      const microphone = media
+        .getUserMedia({
+          audio: { autoGainControl: true, echoCancellation: true, noiseSuppression: true },
+        })
+        .then(
+          (got) => {
+            stream = got;
+            // Stopped meanwhile: let go of the microphone at once.
+            if (ended || ending) for (const track of got.getTracks()) track.stop();
+            return got;
+          },
+          () => {
+            denied = true;
+            return undefined;
+          },
+        );
+      const answering = connectOpenAI({
+        request,
+        offer: offer.sdp ?? "",
+        delay,
+        hints,
+        timeoutMs: 20000,
+        signal: abort.signal,
+      }).catch(() => undefined);
+      const [got, answer] = await Promise.all([microphone, answering]);
+      if (ended) return;
+      if (denied || !got)
+        return fail("Buzz couldn’t open the microphone. Check its permission.");
+      if (!answer) return fail("Couldn’t reach OpenAI. Check its key in Settings → Dictate.");
+      if (answer.outcome !== "answered") {
+        if (answer.reason === "unauthorized") return fail(problemFor("OpenAI", 401));
+        if (answer.reason === "rate_limited") return fail(problemFor("OpenAI", 429));
+        return fail("OpenAI had a problem starting.");
+      }
+      await sender.replaceTrack(got.getAudioTracks()[0] ?? null);
+      if (ended) return;
+      meter = soundMeter(got);
+      if (ended) return void meter?.close();
+      await connection.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+    } catch {
+      fail("Couldn’t start live dictation.");
+    }
+  })();
+  return { stop: () => end(true), cancel: () => close(false) };
 }
 
 // --------------------------------------------------------------------- sound
@@ -912,7 +1241,6 @@ export function apply(ctx) {
   const { useState, useRef, useEffect, useCallback } = React;
   const ui = ctx.reflect.get("ui");
   const notices = ctx.reflect.get("notices");
-  const providerKey = `${ctx.pluginOwner?.id ?? "cool.nilor.dictate"}/${PROVIDER_ID}`;
 
   // ---- settings kept on this device
   const defaults = {
@@ -921,6 +1249,7 @@ export function apply(ctx) {
     delay: "high",
     engine: ENGINES[0].id,
     localModel: DEFAULT_LOCAL_MODEL,
+    quietSeconds: DEFAULT_QUIET_SECONDS,
   };
   const readSettings = () => {
     try {
@@ -930,6 +1259,9 @@ export function apply(ctx) {
         useConversation: saved.useConversation !== false,
         delay: DELAYS.includes(saved.delay) ? saved.delay : defaults.delay,
         engine: engineOf(saved.engine).id,
+        quietSeconds: QUIET_CHOICES.includes(saved.quietSeconds)
+          ? saved.quietSeconds
+          : defaults.quietSeconds,
         localModel:
           typeof saved.localModel === "string" && saved.localModel.trim()
             ? saved.localModel
@@ -979,9 +1311,6 @@ export function apply(ctx) {
   };
   for (const slot of SLOTS) void refreshSecret(slot);
 
-  // ---- the word list for the next live listen, set by the button just before it
-  let pendingHints;
-
   // ---- settings: the engine, its key, and the word list
   function SettingsPanel() {
     const [, redraw] = useState(0);
@@ -989,6 +1318,7 @@ export function apply(ctx) {
     const [words, setWords] = useState(settings.words);
     const [useConversation, setUseConversation] = useState(settings.useConversation);
     const [localModel, setLocalModel] = useState(settings.localModel);
+    const [quietSeconds, setQuietSeconds] = useState(settings.quietSeconds);
     const [note, setNote] = useState("");
     useEffect(() => {
       const listener = () => redraw((n) => n + 1);
@@ -1051,7 +1381,44 @@ export function apply(ctx) {
               { type: "button", onClick: () => void secrets?.openSettings?.(slot).catch(() => {}) },
               "Open key settings",
             );
-      const needsProvider = engine.kind === "live" && ctx.speech.backend() !== providerKey;
+      const chooseQuiet = (value) => {
+        const next = Number(value);
+        if (!QUIET_CHOICES.includes(next)) return;
+        setQuietSeconds(next);
+        saveSettings({ quietSeconds: next });
+      };
+      const quietOptions = QUIET_CHOICES.map((each) => ({
+        value: String(each),
+        label: each ? `After ${each} seconds of quiet` : "Only when I press the button",
+      }));
+      const quietAbout =
+        "How long you can pause before live dictation ends and types your words. It always ends after five minutes.";
+      const quietPicker =
+        engine.kind !== "live"
+          ? null
+          : ui?.Select
+            ? h(ui.Select, {
+                label: "Stop by itself",
+                description: quietAbout,
+                value: String(quietSeconds),
+                onValueChange: chooseQuiet,
+                options: quietOptions,
+              })
+            : h(
+                "label",
+                { title: quietAbout },
+                "Stop by itself ",
+                h(
+                  "select",
+                  {
+                    value: String(quietSeconds),
+                    onChange: (event) => chooseQuiet(event.target.value),
+                  },
+                  quietOptions.map((each) =>
+                    h("option", { key: each.value, value: each.value }, each.label),
+                  ),
+                ),
+              );
       setup = h(
         "div",
         { key: slot, style: column },
@@ -1084,9 +1451,7 @@ export function apply(ctx) {
             : null,
           note ? h("span", { role: "status" }, note) : null,
         ),
-        needsProvider
-          ? h("p", null, "One more step: in Settings → Speech to text, choose OpenAI (Dictate).")
-          : null,
+        quietPicker,
       );
     } else {
       const modelInput = ui?.Input
@@ -1193,7 +1558,7 @@ export function apply(ctx) {
   // An older Buzz without this page still shows the same panel under Speech to text.
   ctx.settingsCards?.register?.({ id: "dictate", title: "Dictate", component: SettingsPanel });
 
-  // ---- speech provider: the OpenAI engine, and Buzz's own dictation
+  // ---- speech provider: lets Buzz's own speech features use the same key
   ctx.speech.registerProvider({
     id: PROVIDER_ID,
     label: "OpenAI (Dictate)",
@@ -1205,8 +1570,11 @@ export function apply(ctx) {
       return () => void listeners.delete(listener);
     },
     async connect(request, { signal }) {
-      const hints = pendingHints;
-      pendingHints = undefined;
+      // Buzz's own speech features come this way; the button does not.
+      const hints = {
+        prompt: "Speech in the Buzz app.",
+        keywords: mergeKeywords([splitWords(settings.words)]),
+      };
       if (secret.openai === "needs-setup")
         return { outcome: "failed", reason: "missing_credentials" };
       try {
@@ -1287,6 +1655,26 @@ export function apply(ctx) {
           ],
     );
 
+  /** Getting ready: an amber ring that turns. Not listening yet. */
+  const waitIcon = () =>
+    h(
+      "svg",
+      { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true" },
+      h("circle", { cx: 8, cy: 8, r: 5.5, stroke: STARTING_COLOR, strokeOpacity: 0.3, strokeWidth: 2 }),
+      h(
+        "path",
+        { d: "M8 2.5a5.5 5.5 0 0 1 5.5 5.5", stroke: STARTING_COLOR, strokeWidth: 2, strokeLinecap: "round" },
+        h("animateTransform", {
+          attributeName: "transform",
+          type: "rotate",
+          from: "0 8 8",
+          to: "360 8 8",
+          dur: "0.9s",
+          repeatCount: "indefinite",
+        }),
+      ),
+    );
+
   function Dictate(props) {
     // idle, starting, listening (live), recording, writing
     const [state, setState] = useState("idle");
@@ -1344,45 +1732,39 @@ export function apply(ctx) {
     };
 
     const startLive = (engine) => {
-      const status = ctx.speech.status();
-      const mine = ctx.speech.backend() === providerKey;
-      if (status === "unavailable" || (!mine && status === "needs-setup")) {
-        say("Choose a provider in Settings → Speech to text.");
-        void notices?.show({
-          title: "Dictate needs one step",
-          description: "Open Settings → Speech to text and choose OpenAI (Dictate).",
-        });
-        return;
-      }
-      if (mine && secret.openai === "needs-setup") {
+      if (secret.openai === "needs-setup") {
         needsKey(engine);
         return;
       }
       setProblem("");
       setPreview("");
-      pendingHints = gatherHints(latest.current);
       const token = { stop() {}, cancel() {} };
       run.current = token;
       const limit = setTimeout(() => token.stop(), MAX_LISTEN_MS);
       token.limit = limit;
-      const scope = latest.current.scope;
-      const community =
-        typeof scope === "string" && /^(wss|https):\/\//.test(scope) ? scope : undefined;
-      const current = ctx.speech.listen({
-        ...(community ? { community } : {}),
+      const current = listenLive({
+        request: (input) => ctx.host.request(input),
+        hints: gatherHints(latest.current),
         delay: settings.delay,
-        onText: (text) => setPreview(text),
-        onEnd: (text) => {
-          deliver(text);
-          setPreview("");
+        quietMs: settings.quietSeconds * 1000,
+        onText: (text) => {
+          if (mounted.current) setPreview(text);
         },
-        onError: (_failure, message) => say(message || "Dictation failed."),
+        onEnd: (text) => {
+          if (text) deliver(text);
+          else say("Didn’t catch any words.");
+          if (mounted.current) setPreview("");
+        },
+        onError: (message) => {
+          say(message || "Dictation failed.");
+          void refreshSecret("openai");
+        },
         onState: (next) => {
           if (next === "idle" && run.current === token) {
             run.current = undefined;
             clearTimeout(limit);
           }
-          setState(next);
+          if (mounted.current) setState(next);
         },
       });
       token.stop = current.stop;
@@ -1481,21 +1863,26 @@ export function apply(ctx) {
     };
 
     const active = state !== "idle";
+    const starting = state === "starting";
+    const hearing = state === "listening" || state === "recording";
     const writing = state === "writing";
     const label = writing
       ? "Writing your words"
-      : active
-        ? "Stop dictating and type the text"
-        : "Dictate (talk to type)";
+      : starting
+        ? "Starting. Not listening yet. Press to cancel"
+        : active
+          ? "Stop dictating and type the text"
+          : "Dictate (talk to type)";
     const onClick = () => (run.current ? run.current.stop() : start());
     const disabled = writing || (props.disabled && !active);
     const button = ui?.IconButton
       ? h(ui.IconButton, {
-          icon: icon(active),
+          icon: starting ? waitIcon() : icon(hearing),
           "aria-label": label,
           title: label,
           size: "sm",
-          variant: active ? "destructive" : "ghost",
+          // Red only while the microphone is heard.
+          variant: hearing ? "destructive" : active ? "subtle" : "ghost",
           "aria-pressed": active,
           disabled,
           onClick,
@@ -1510,14 +1897,14 @@ export function apply(ctx) {
             disabled,
             onClick,
           },
-          icon(active),
+          starting ? waitIcon() : icon(hearing),
         );
     const tail = preview.length > 60 ? `…${preview.slice(-60)}` : preview;
     const clockText = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
     const note = problem
       ? problem
-      : state === "starting"
-        ? "Starting…"
+      : starting
+        ? "Starting… not listening yet"
         : state === "listening"
           ? tail || "Listening…"
           : state === "recording"
@@ -1538,13 +1925,17 @@ export function apply(ctx) {
               title: problem || preview,
               style: {
                 fontSize: 12,
-                opacity: 0.8,
+                opacity: starting && !problem ? 1 : 0.8,
                 maxWidth: 320,
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
+                ...(starting && !problem ? { color: STARTING_COLOR } : {}),
               },
             },
+            hearing && !problem
+              ? h("span", { "aria-hidden": "true", style: { color: HEARING_COLOR } }, "● ")
+              : null,
             note,
           )
         : null,

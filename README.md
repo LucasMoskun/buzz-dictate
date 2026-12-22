@@ -20,14 +20,16 @@ A Buzz plugin runs with the same reach as Buzz itself, with no sandbox. Read `pl
 
 | Engine | What you need | How it feels |
 | --- | --- | --- |
-| OpenAI, live | An OpenAI API key | Words appear while you talk. Stops by itself after three seconds of silence. Takes a moment to start. |
+| OpenAI, live | An OpenAI API key | Words appear while you talk. Click to finish, or stay quiet and it finishes by itself (after 10 seconds unless you change it). Takes a moment to start. |
 | OpenAI, after you stop | The same OpenAI API key | Starts at once. Talk, click to finish, and the text appears a few seconds later. |
 | Groq | A Groq API key | Talk, click to finish, and the text appears in under a second. |
 | Google Gemini | A Gemini API key from Google AI Studio | Talk, click to finish, and the text appears in a few seconds. |
 | Deepgram | A Deepgram API key with the **Member** role | Talk, click to finish, and the text appears in under a second. English. |
 | On this computer | whisper.cpp and a model file | Talk, click to finish. Nothing leaves your computer. |
 
-**OpenAI, live** needs one more step: in **Settings → Speech to text**, choose **OpenAI (Dictate)**. Buzz itself runs the microphone for this engine, and that is where you tell it which provider to use.
+**OpenAI, live** lets you pause to think. Under **Stop by itself** in **Settings → Dictate** you choose how long a pause ends the dictation: 3, 10 or 30 seconds of quiet, or only when you click the button. Quiet means no sound at the microphone, so a pause in the middle of a thought does not end it early. It always ends after five minutes.
+
+The button shows where you are: an amber ring while it starts (not listening yet), red while it hears you.
 
 **Deepgram** keys come with a role. A key below Member cannot create the two-minute pass this plugin uses, and Dictate will say so.
 
@@ -74,7 +76,9 @@ Each provider bills by its own rates; see its pricing page.
 
 `plugin.js` uses Buzz's plugin API in two ways.
 
-For **OpenAI, live** it registers a speech provider. Buzz makes a WebRTC offer; the provider answers it with an OpenAI Realtime transcription session (`POST /v1/realtime/client_secrets`, then `POST /v1/realtime/calls`), and the button calls `ctx.speech.listen`. Words appear about two seconds behind your voice. That is the model's `high` delay setting, which is slower but keeps sentences whole when you pause to think.
+For **OpenAI, live** the plugin opens the microphone and an OpenAI Realtime transcription session over WebRTC (`POST /v1/realtime/client_secrets`, then `POST /v1/realtime/calls`). Words appear a few seconds behind your voice, and after a pause the first new words can take about six seconds. That is the model's `high` delay setting, which is slower but keeps sentences whole. Because the words run behind, the plugin does not wait on them to decide you have stopped: it reads the microphone's level, and ends only after the chosen time with no sound and no new words. Sound that brings no words for ten more seconds is treated as a noisy room.
+
+Buzz's own `ctx.speech.listen` is not used for the button, because it ends three seconds after the last word arrives, which cuts off anyone who pauses. The plugin still registers a speech provider (**OpenAI (Dictate)** under **Settings → Speech to text**), so Buzz's own speech features can use the same key if you choose it there.
 
 For **every other engine** the plugin records the microphone itself, the same way Buzz's voice notes do, and sends the recording when you click to finish:
 

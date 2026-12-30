@@ -1235,6 +1235,93 @@ async function decodeRecording(bytes) {
 
 // --------------------------------------------------------------------- plugin
 
+// ------------------------------------------------ send pressed while talking
+
+/** Buzz's own choice: with it on, Enter adds a line and only ⌘/Ctrl+Enter sends. */
+const SEND_KEY_PREFERENCE = "buzz-send-with-mod-enter.v1";
+/** Buzz reads the message box when it sends: the typed words get this long to land. */
+const SEND_AFTER_MS = 150;
+
+/** Whether this key press is the one that sends in Buzz's message box. */
+function keySends(event, win) {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.repeat) return false;
+  if (event.shiftKey || event.altKey) return false;
+  const apple = /mac|iphone|ipad|ipod/i.test(win.navigator?.platform ?? "");
+  if (apple ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) return true;
+  if (event.metaKey || event.ctrlKey) return false;
+  try {
+    if (win.localStorage.getItem(SEND_KEY_PREFERENCE) === "on") return false;
+  } catch {
+    // Unreadable storage reads as Buzz's default: Enter sends.
+  }
+  // Enter adds an item inside a list, and picks from an open suggestion list.
+  const at = win.getSelection?.()?.anchorNode;
+  const element = at && at.nodeType !== 1 ? at.parentElement : at;
+  if (element?.closest?.("li")) return false;
+  if (win.document.querySelector('[role="listbox"]')) return false;
+  return true;
+}
+
+/**
+ * Watches the message box the button sits in for a send: its Send button or
+ * the sending key. `onSend(form)` returns true to take the send over; the press
+ * is then stopped before Buzz sees it. Buzz has no "before send" for plugins,
+ * so this listens on the window, ahead of the app. Returns the cleanup.
+ */
+function watchSend(root, onSend) {
+  const doc = root?.ownerDocument;
+  const win = doc?.defaultView;
+  if (!win?.addEventListener) return () => {};
+  const formOf = () => {
+    const own = root.closest("form");
+    if (own) return own;
+    // A folded toolbar draws the button outside the form: fine while there is one box.
+    const all = doc.querySelectorAll("form[data-message-composer]");
+    return all.length === 1 ? all[0] : null;
+  };
+  const sendButton = (event, form) => {
+    const button = event.target?.closest?.('button[type="submit"]');
+    return button && form.contains(button) ? button : null;
+  };
+  const take = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  const click = (event) => {
+    const form = event.isTrusted && formOf();
+    if (form && sendButton(event, form) && onSend(form)) take(event);
+  };
+  // With an empty message box Buzz disables Send: no click comes, only the press.
+  const lift = (event) => {
+    const form = event.isTrusted && formOf();
+    if (form && sendButton(event, form)?.disabled) onSend(form);
+  };
+  const key = (event) => {
+    if (!event.isTrusted || !keySends(event, win)) return;
+    const form = formOf();
+    if (!form || !form.contains(event.target) || !event.target.closest?.("[data-composer-input]")) return;
+    if (onSend(form)) take(event);
+  };
+  win.addEventListener("click", click, true);
+  win.addEventListener("pointerup", lift, true);
+  win.addEventListener("keydown", key, true);
+  return () => {
+    win.removeEventListener("click", click, true);
+    win.removeEventListener("pointerup", lift, true);
+    win.removeEventListener("keydown", key, true);
+  };
+}
+
+/** Sends the message box the way its Send button does. */
+function submitForm(form) {
+  if (!form?.isConnected) return;
+  try {
+    form.requestSubmit();
+  } catch {
+    // The box went away, or the app refuses the send: the words stay typed.
+  }
+}
+
 export function apply(ctx) {
   const React = ctx.react;
   const h = React.createElement;
@@ -1686,6 +1773,13 @@ export function apply(ctx) {
     const latest = useRef(props);
     latest.current = props;
     const clearProblem = useRef(undefined);
+    const root = useRef(null);
+    const phase = useRef(state);
+    phase.current = state;
+    // Send pressed while the words were still on their way: the form to send
+    // once they are typed.
+    const held = useRef(undefined);
+    const [sendWaits, setSendWaits] = useState(false);
 
     const say = useCallback((message) => {
       if (!mounted.current) return;
@@ -1706,16 +1800,28 @@ export function apply(ctx) {
       };
     }, []);
 
+    /** The words did not arrive: a send that waited for them does not happen. */
+    const unsent = (message) => {
+      const waited = held.current;
+      held.current = undefined;
+      if (mounted.current) setSendWaits(false);
+      return waited ? `${message} Not sent.` : message;
+    };
+
     const deliver = (text) => {
       if (mounted.current) {
         const now = latest.current;
         if (now.insertText(`${text} `)) {
           now.focus();
+          const form = held.current;
+          held.current = undefined;
+          setSendWaits(false);
+          if (form) setTimeout(() => submitForm(form), SEND_AFTER_MS);
           return;
         }
       }
       void ctx.host.writeClipboardText?.(text);
-      if (mounted.current) say("Couldn’t type here. The text is on your clipboard.");
+      if (mounted.current) say(unsent("Couldn’t type here. The text is on your clipboard."));
       else
         void notices?.show({
           title: "Your dictation is on the clipboard",
@@ -1752,11 +1858,11 @@ export function apply(ctx) {
         },
         onEnd: (text) => {
           if (text) deliver(text);
-          else say("Didn’t catch any words.");
+          else say(unsent("Didn’t catch any words."));
           if (mounted.current) setPreview("");
         },
         onError: (message) => {
-          say(message || "Dictation failed.");
+          say(unsent(message || "Dictation failed."));
           void refreshSecret("openai");
         },
         onState: (next) => {
@@ -1833,9 +1939,9 @@ export function apply(ctx) {
             })
           ).trim();
           if (text) deliver(text);
-          else say("Didn’t catch any words.");
+          else say(unsent("Didn’t catch any words."));
         } catch (error) {
-          say(error instanceof DictateError ? error.message : "Dictation failed.");
+          say(unsent(error instanceof DictateError ? error.message : "Dictation failed."));
           if (engine.slot) void refreshSecret(engine.slot);
         } finally {
           done();
@@ -1863,6 +1969,29 @@ export function apply(ctx) {
     };
 
     const active = state !== "idle";
+    // Send pressed while dictating: stop, type the words, then send. Before
+    // the microphone is on nothing was heard, so that send goes as it is.
+    useEffect(() => {
+      if (!active) {
+        held.current = undefined;
+        setSendWaits(false);
+        return undefined;
+      }
+      return watchSend(root.current, (form) => {
+        const token = run.current;
+        if (!token) return false;
+        if (phase.current === "starting") {
+          token.cancel();
+          return false;
+        }
+        if (!held.current) {
+          held.current = form;
+          setSendWaits(true);
+        }
+        if (phase.current === "listening" || phase.current === "recording") token.stop();
+        return true;
+      });
+    }, [active]);
     const starting = state === "starting";
     const hearing = state === "listening" || state === "recording";
     const writing = state === "writing";
@@ -1910,11 +2039,13 @@ export function apply(ctx) {
           : state === "recording"
             ? `Recording ${clockText}. Press again to finish.`
             : writing
-              ? "Writing…"
+              ? sendWaits
+                ? "Writing… then sending"
+                : "Writing…"
               : "";
     return h(
       "span",
-      { style: { display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 } },
+      { ref: root, style: { display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 } },
       button,
       note
         ? h(

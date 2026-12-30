@@ -31,6 +31,8 @@ A Buzz plugin runs with the same reach as Buzz itself, with no sandbox. Read `pl
 
 The button shows where you are: an amber ring while it starts (not listening yet), red while it hears you.
 
+**You can send without stopping first.** Press Send (or the key that sends) while Dictate is still listening: it stops, types your words into the message box, and then sends the message. The button says "Writing… then sending" meanwhile. If no words come back, nothing is sent and the button says so. Buzz has no "before send" for plugins, so Dictate watches for the press itself; a message sent this way goes through the message box's own send, without the app's mark that a person pressed the button.
+
 **Deepgram** keys come with a role. A key below Member cannot create the two-minute pass this plugin uses, and Dictate will say so.
 
 ### The local model

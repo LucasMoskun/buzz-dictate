@@ -1,0 +1,76 @@
+{
+  "source": {
+    "code": "https://github.com/dkaraush/tinyasr",
+    "commit": "c2e03f26442ab2e4b9e14c3919a85eede2f86d84",
+    "model": "https://huggingface.co/TelegramMessenger/TinyASR",
+    "revision": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239"
+  },
+  "languages": [
+    "en",
+    "es",
+    "it",
+    "pt"
+  ],
+  "wasm": {
+    "name": "tinyasr.wasm",
+    "bytes": 885977,
+    "sha256": "feaf674f85b66ff80243397f3c10f103d5eef92ffae277490601ea45af2eb0e7"
+  },
+  "vad": {
+    "name": "silero_vad.onnx",
+    "bytes": 2204103,
+    "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+  },
+  "model": {
+    "name": "en-es-it-pt.tzf",
+    "bytes": 36923569,
+    "sha256": "93d31b5893148bc52012611ad0075fd84d1b51eee5b32bac8fca39fa1c8afdf3",
+    "parts": [
+      {
+        "name": "en-es-it-pt.tzf.part00",
+        "bytes": 4194304,
+        "sha256": "62f230d4a13855ca9e2d30b8f890dd54ea761303ecd5434961429cc29f55b679"
+      },
+      {
+        "name": "en-es-it-pt.tzf.part01",
+        "bytes": 4194304,
+        "sha256": "436c61affd9d25e12b74c303d9ffb350f1f59f1b4a1b7618a049c2c60c4ca3c2"
+      },
+      {
+        "name": "en-es-it-pt.tzf.part02",
+        "bytes": 4194304,
+        "sha256": "8dc5286a71b7567b53b82b39a304a7b0e31dd91a6ef3e120ec6ddac3949f72c8"
+      },
+      {
+        "name": "en-es-it-pt.tzf.part03",
+        "bytes": 4194304,
+        "sha256": "ccd274e8466f2c6182512147bc1888188ad7283ded4ba64ce6c400ec9802351f"
+      },
+      {
+        "name": "en-es-it-pt.tzf.part04",
+        "bytes": 4194304,
+        "sha256": "e9983b9872d21e79e42ff5331a5f2c2b71d817e40cea80c22e1baf03b13a7ad1"
+      },
+      {
+        "name": "en-es-it-pt.tzf.part05",
+        "bytes": 4194304,
+        "sha256": "e793bb3f894c6cd44302df66bd8326cb2c7e984ea3b38e3d1dfe9b1f35425c7e"
+      },
+      {
+        "name": "en-es-it-pt.tzf.part06",
+        "bytes": 4194304,
+        "sha256": "5dfdadb26a0e920ec4894469ef2289a146329d311643a739052e312e241e203a"
+      },
+      {
+        "name": "en-es-it-pt.tzf.part07",
+        "bytes": 4194304,
+        "sha256": "61acc4411b52a683f062faafce17a124c36f19778af48db0615419b617ae15ad"
+      },
+      {
+        "name": "en-es-it-pt.tzf.part08",
+        "bytes": 3369137,
+        "sha256": "cac18b66eaffeff54a5e69acf43acf4a7a80ec41781e73195ca3e6d34ce08f55"
+      }
+    ]
+  }
+}

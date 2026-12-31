@@ -11,6 +11,8 @@
 //   - Groq, Google Gemini, Deepgram, or whisper.cpp on this computer: the
 //     plugin records, and when you stop it sends the recording to the engine
 //     and types what comes back.
+//   - On this computer, no install: the plugin downloads a small open model
+//     (TinyASR) once and runs it inside Buzz as WebAssembly.
 //
 // Every key stays in Buzz's own key store; this plugin never sees one.
 //
@@ -48,6 +50,36 @@ const DEEPGRAM_MODEL = "nova-3";
 const LOCAL_PROCESS = "whisper";
 const DEFAULT_LOCAL_MODEL = "~/whisper-models/ggml-large-v3-turbo-q5_0.bin";
 const SETTINGS_KEY = "cool.nilor.dictate.settings.v1";
+// The files of the no-install engine: unchanged copies from the TinyASR project
+// (github.com/dkaraush/tinyasr, Apache-2.0) and Silero VAD (MIT), kept on this
+// repository's `models` branch at one fixed commit. A Buzz plugin can download
+// at most 16 MiB in one request, so the model is there in pieces. Every file is
+// checked against its SHA-256 below before it is used.
+const TINY = {
+  version: "0a966e00a555cb1de70f847c6da4a004e0dce045",
+  base: "https://raw.githubusercontent.com/LucasMoskun/buzz-dictate/0a966e00a555cb1de70f847c6da4a004e0dce045/tinyasr/",
+  language: "en",
+  wasm: { name: "tinyasr.wasm", bytes: 885977, sha256: "feaf674f85b66ff80243397f3c10f103d5eef92ffae277490601ea45af2eb0e7" },
+  vad: { name: "silero_vad.onnx", bytes: 2204103, sha256: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31" },
+  model: {
+    bytes: 36923569,
+    sha256: "93d31b5893148bc52012611ad0075fd84d1b51eee5b32bac8fca39fa1c8afdf3",
+    parts: [
+      { name: "en-es-it-pt.tzf.part00", bytes: 4194304, sha256: "62f230d4a13855ca9e2d30b8f890dd54ea761303ecd5434961429cc29f55b679" },
+      { name: "en-es-it-pt.tzf.part01", bytes: 4194304, sha256: "436c61affd9d25e12b74c303d9ffb350f1f59f1b4a1b7618a049c2c60c4ca3c2" },
+      { name: "en-es-it-pt.tzf.part02", bytes: 4194304, sha256: "8dc5286a71b7567b53b82b39a304a7b0e31dd91a6ef3e120ec6ddac3949f72c8" },
+      { name: "en-es-it-pt.tzf.part03", bytes: 4194304, sha256: "ccd274e8466f2c6182512147bc1888188ad7283ded4ba64ce6c400ec9802351f" },
+      { name: "en-es-it-pt.tzf.part04", bytes: 4194304, sha256: "e9983b9872d21e79e42ff5331a5f2c2b71d817e40cea80c22e1baf03b13a7ad1" },
+      { name: "en-es-it-pt.tzf.part05", bytes: 4194304, sha256: "e793bb3f894c6cd44302df66bd8326cb2c7e984ea3b38e3d1dfe9b1f35425c7e" },
+      { name: "en-es-it-pt.tzf.part06", bytes: 4194304, sha256: "5dfdadb26a0e920ec4894469ef2289a146329d311643a739052e312e241e203a" },
+      { name: "en-es-it-pt.tzf.part07", bytes: 4194304, sha256: "61acc4411b52a683f062faafce17a124c36f19778af48db0615419b617ae15ad" },
+      { name: "en-es-it-pt.tzf.part08", bytes: 3369137, sha256: "cac18b66eaffeff54a5e69acf43acf4a7a80ec41781e73195ca3e6d34ce08f55" },
+    ],
+  },
+};
+/** Where the downloaded files are kept in the app's own storage. */
+const TINY_DB = "cool.nilor.dictate.models";
+const TINY_KEYS = { version: "tinyasr:version", wasm: "tinyasr:wasm", vad: "tinyasr:vad", model: "tinyasr:model" };
 const DEFAULT_WORDS = "Buzz";
 /** Getting ready is amber; red is kept for when the microphone is heard. */
 const STARTING_COLOR = "#e0a100";
@@ -134,10 +166,16 @@ const ENGINES = [
     about: "Nova-3, English. Needs a key with the Member role.",
   },
   {
-    id: "local",
-    label: "On this computer",
+    id: "tinyasr",
+    label: "On this computer, no install",
     kind: "record",
-    about: "whisper.cpp. No key, and your voice never leaves this computer.",
+    about: "TinyASR, English. One download, no key, and your voice never leaves this computer.",
+  },
+  {
+    id: "local",
+    label: "On this computer, whisper.cpp",
+    kind: "record",
+    about: "Needs whisper.cpp installed. No key, and your voice never leaves this computer.",
   },
 ];
 const SLOTS = ["openai", "groq", "google", "deepgram"];
@@ -1064,9 +1102,326 @@ async function transcribeLocal({ spawn, wav, model, hints, timeoutMs = 180000 })
   throw new DictateError("The model on this computer couldn’t read that recording.");
 }
 
+// ---------------------------------------- on this computer, no install (TinyASR)
+
+function tinyTotalBytes(files = TINY) {
+  return files.wasm.bytes + files.vad.bytes + files.model.bytes;
+}
+
+async function sha256Hex(bytes) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw new DictateError("This version of Buzz can’t check the download.");
+  const digest = new Uint8Array(await subtle.digest("SHA-256", bytes));
+  let hex = "";
+  for (const byte of digest) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
+
+/** The app's own storage for the model files (IndexedDB). `durable` turns
+ * false once it can't be used; the files then stay only in memory. */
+function tinyStore(idb = globalThis.indexedDB) {
+  const memory = new Map();
+  let opening;
+  const open = () =>
+    (opening ??= new Promise((resolve, reject) => {
+      const request = idb.open(TINY_DB, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("files");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error ?? new Error("storage"));
+      request.onblocked = () => reject(new Error("storage is busy"));
+    }).catch((error) => {
+      opening = undefined;
+      throw error;
+    }));
+  const run = async (mode, work) => {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction("files", mode);
+      const request = work(transaction.objectStore("files"));
+      transaction.oncomplete = () => resolve(request?.result);
+      transaction.onerror = () => reject(transaction.error ?? new Error("storage"));
+      transaction.onabort = () => reject(transaction.error ?? new Error("storage"));
+    });
+  };
+  const store = {
+    durable: Boolean(idb),
+    async get(key) {
+      if (memory.has(key)) return memory.get(key);
+      if (!store.durable) return undefined;
+      try {
+        return await run("readonly", (files) => files.get(key));
+      } catch {
+        return undefined;
+      }
+    },
+    /** Saves every entry, or keeps them all in memory when storage refuses. */
+    async putAll(entries) {
+      if (store.durable) {
+        try {
+          await run("readwrite", (files) => {
+            for (const [key, value] of entries) files.put(value, key);
+          });
+          return;
+        } catch {
+          store.durable = false;
+        }
+      }
+      for (const [key, value] of entries) memory.set(key, value);
+    },
+    async clear() {
+      memory.clear();
+      if (!idb) return;
+      try {
+        await run("readwrite", (files) => files.clear());
+      } catch {
+        // Nothing saved, or nothing that can be reached.
+      }
+    },
+  };
+  return store;
+}
+
+/** One file through Buzz's byte download, checked by size and SHA-256.
+ * `requestBytes` is `ctx.host.requestBytes`. */
+async function tinyFetch({ requestBytes, url, file, tries = 3 }) {
+  let last = "Couldn’t download the model. Check your connection and try again.";
+  for (let attempt = 0; attempt < tries; attempt += 1) {
+    let response;
+    try {
+      response = await requestBytes({ url, maxBytes: file.bytes, timeoutMs: 30000 });
+    } catch {
+      continue;
+    }
+    if (response?.status !== 200 || !(response.body instanceof Uint8Array)) {
+      last = `Couldn’t download the model (${response?.status ?? "no answer"}).`;
+      continue;
+    }
+    // A copy: the host may reuse the buffer the answer came in.
+    const bytes = new Uint8Array(response.body);
+    if (bytes.length === file.bytes && (await sha256Hex(bytes)) === file.sha256) return bytes;
+    last = "The download didn’t match what was expected. Try again.";
+  }
+  throw new DictateError(last);
+}
+
+/** The TinyASR library, loaded with its model. Sound is mono, 16 kHz. */
+async function tinyLoad({ wasm, vad, model }) {
+  if (typeof WebAssembly === "undefined")
+    throw new DictateError("This version of Buzz can’t run the model.");
+  const now = () => globalThis.performance.now() / 1000;
+  const { instance } = await WebAssembly.instantiate(wasm, { env: { now } });
+  const x = instance.exports;
+  const bytes = () => new Uint8Array(x.memory.buffer);
+  const put = (data) => {
+    const pointer = x.tinyasr_alloc(data.length);
+    bytes().set(data, pointer);
+    return pointer;
+  };
+  const text = (pointer) => {
+    if (!pointer) return "";
+    const all = bytes();
+    let end = pointer;
+    while (all[end]) end += 1;
+    // A copy: the decoder does not take a view on memory that can grow.
+    return new TextDecoder().decode(all.slice(pointer, end));
+  };
+  const string = (value) => {
+    const data = new TextEncoder().encode(`${value}\0`);
+    return [put(data), data.length];
+  };
+  const error = x.tinyasr_alloc(512);
+  const modelAt = put(model);
+  const vadAt = put(vad);
+  const models = x.tinyasr_load(modelAt, model.length, vadAt, vad.length, error, 512);
+  x.tinyasr_dealloc(modelAt, model.length);
+  x.tinyasr_dealloc(vadAt, vad.length);
+  if (!models) throw new DictateError("The model on this computer couldn’t be loaded.");
+  return {
+    /** `sound`: Float32Array at 16 kHz. `keywords`: names to get right. */
+    async transcribe(sound, { keywords = [], language = TINY.language } = {}) {
+      const [lang, langLength] = string(language);
+      const file = x.tinyasr_file_new(models, lang, 0, error, 512);
+      x.tinyasr_dealloc(lang, langLength);
+      if (!file) throw new DictateError("The model on this computer doesn’t know that language.");
+      try {
+        if (keywords.length) {
+          const [title, titleLength] = string(keywords.join(", "));
+          const [none, noneLength] = string("");
+          x.tinyasr_file_set_context(file, title, none, none, 0);
+          x.tinyasr_dealloc(title, titleLength);
+          x.tinyasr_dealloc(none, noneLength);
+        }
+        const words = [];
+        const drain = () => {
+          for (let next; (next = x.tinyasr_file_next(file)); )
+            for (const piece of JSON.parse(text(next))) words.push(piece.text);
+        };
+        const second = SPEECH_RATE;
+        let since = globalThis.performance.now();
+        for (let at = 0; at < sound.length; at += second) {
+          const chunk = sound.subarray(at, at + second);
+          const pointer = x.tinyasr_alloc(chunk.length * 4);
+          new Float32Array(x.memory.buffer, pointer, chunk.length).set(chunk);
+          x.tinyasr_file_push(file, pointer, chunk.length);
+          x.tinyasr_dealloc(pointer, chunk.length * 4);
+          drain();
+          // A long recording must not freeze the app while it is written.
+          if (globalThis.performance.now() - since > 40) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            since = globalThis.performance.now();
+          }
+        }
+        x.tinyasr_file_finish(file);
+        drain();
+        return words.join(" ").replace(/\s+/g, " ").trim();
+      } finally {
+        x.tinyasr_file_free(file);
+      }
+    },
+  };
+}
+
+/**
+ * The no-install engine: its download, where it is kept, and the loaded model.
+ * `status()` is "checking", "missing", "downloading", "ready" or "unavailable"
+ * (this Buzz can't download or run it). `onChange` is called when it or
+ * `progress()` (0 to 1) changes.
+ */
+function tinyEngine({ requestBytes, store = tinyStore(), onChange = () => {}, files = TINY, idleMs = 300000 }) {
+  const usable = typeof requestBytes === "function" && typeof WebAssembly !== "undefined";
+  let status = usable ? "checking" : "unavailable";
+  let progress = 0;
+  let problem = "";
+  let loaded;
+  let idle;
+  let downloading;
+  /** Pieces already downloaded, so a second try goes on where the first stopped. */
+  const fetched = new Map();
+  const set = (next) => {
+    status = next;
+    onChange();
+  };
+  const checked = usable
+    ? store
+        .get(TINY_KEYS.version)
+        .then((version) => set(version === files.version ? "ready" : "missing"))
+        .catch(() => set("missing"))
+    : Promise.resolve();
+  const get = async (file) => {
+    const url = files.base + file.name;
+    if (!fetched.has(url)) fetched.set(url, await tinyFetch({ requestBytes, url, file }));
+    return fetched.get(url);
+  };
+  const download = () =>
+    (downloading ??= (async () => {
+      await checked;
+      if (status === "ready" || status === "unavailable") return;
+      problem = "";
+      progress = 0;
+      set("downloading");
+      const total = tinyTotalBytes(files);
+      let done = 0;
+      const step = (bytes) => {
+        done += bytes.length;
+        progress = done / total;
+        onChange();
+        return bytes;
+      };
+      try {
+        const wasm = step(await get(files.wasm));
+        const vad = step(await get(files.vad));
+        const model = new Uint8Array(files.model.bytes);
+        let at = 0;
+        for (const part of files.model.parts) {
+          const piece = step(await get(part));
+          model.set(piece, at);
+          at += piece.length;
+        }
+        if (at !== model.length || (await sha256Hex(model)) !== files.model.sha256)
+          throw new DictateError("The download didn’t match what was expected. Try again.");
+        // The version goes in with the files, so a half-saved set never counts.
+        await store.putAll([
+          [TINY_KEYS.wasm, wasm],
+          [TINY_KEYS.vad, vad],
+          [TINY_KEYS.model, model],
+          [TINY_KEYS.version, files.version],
+        ]);
+        fetched.clear();
+        set("ready");
+      } catch (error) {
+        problem = error instanceof DictateError ? error.message : "Couldn’t download the model.";
+        set("missing");
+      }
+    })().finally(() => {
+      downloading = undefined;
+    }));
+  const load = () =>
+    (loaded ??= (async () => {
+      const [wasm, vad, model] = await Promise.all([
+        store.get(TINY_KEYS.wasm),
+        store.get(TINY_KEYS.vad),
+        store.get(TINY_KEYS.model),
+      ]);
+      if (!wasm || !vad || !model) {
+        set("missing");
+        throw new DictateError("Download the model first in Settings → Dictate.");
+      }
+      return tinyLoad({ wasm, vad, model });
+    })().catch((error) => {
+      loaded = undefined;
+      throw error instanceof DictateError
+        ? error
+        : new DictateError("The model on this computer couldn’t be loaded.");
+    }));
+  return {
+    status: () => status,
+    progress: () => progress,
+    problem: () => problem,
+    /** False when the files could not be saved and stay only until Buzz closes. */
+    durable: () => store.durable,
+    ready: () => checked,
+    download,
+    async remove() {
+      clearTimeout(idle);
+      loaded = undefined;
+      fetched.clear();
+      problem = "";
+      await store.clear();
+      if (usable) set("missing");
+    },
+    /** Loads the model ahead of time, while the person is still talking. */
+    warm() {
+      if (status === "ready") void load().catch(() => undefined);
+    },
+    async transcribe(sound, hints) {
+      await checked;
+      if (status === "unavailable")
+        throw new DictateError("This version of Buzz can’t run the model on this computer.");
+      if (status !== "ready")
+        throw new DictateError("Download the model first in Settings → Dictate.");
+      const engine = await load();
+      clearTimeout(idle);
+      try {
+        return await engine.transcribe(sound, { keywords: hints?.keywords ?? [] });
+      } catch (error) {
+        loaded = undefined;
+        throw error instanceof DictateError
+          ? error
+          : new DictateError("The model on this computer couldn’t read that recording.");
+      } finally {
+        // The loaded model holds about 100 MB; let it go when unused.
+        idle = setTimeout(() => {
+          loaded = undefined;
+        }, idleMs);
+      }
+    },
+  };
+}
+
 /** A finished recording to text with `engineId`. `decode` turns the recorded
  * file into samples; `host` is `ctx.host`; `prepared` is an OpenAI session
- * opened while the person was still talking, which this closes. */
+ * opened while the person was still talking, which this closes; `tiny` is
+ * the no-install engine. */
 async function transcribeRecording(input) {
   try {
     return await transcribeWith(input);
@@ -1075,7 +1430,16 @@ async function transcribeRecording(input) {
   }
 }
 
-async function transcribeWith({ engineId, recording, hints, host, localModel, decode, prepared }) {
+async function transcribeWith({
+  engineId,
+  recording,
+  hints,
+  host,
+  localModel,
+  decode,
+  prepared,
+  tiny,
+}) {
   const request = (input) => host.request(input);
   const { bytes, mime } = recording;
   if (!bytes?.length) return "";
@@ -1128,6 +1492,10 @@ async function transcribeWith({ engineId, recording, hints, host, localModel, de
     }
   }
   const sound = resample(mono, rate, SPEECH_RATE);
+  if (engineId === "tinyasr") {
+    if (!tiny) throw new DictateError("This version of Buzz can’t run the model on this computer.");
+    return tiny.transcribe(sound, hints);
+  }
   if (engineId === "local")
     return transcribeLocal({
       spawn: host.spawn ? (id, options) => host.spawn(id, options) : undefined,
@@ -1398,6 +1766,15 @@ export function apply(ctx) {
   };
   for (const slot of SLOTS) void refreshSecret(slot);
 
+  // ---- the no-install engine: its download and the loaded model
+  const tiny = tinyEngine({
+    requestBytes:
+      typeof ctx.host.requestBytes === "function"
+        ? (input) => ctx.host.requestBytes(input)
+        : undefined,
+    onChange: notify,
+  });
+
   // ---- settings: the engine, its key, and the word list
   function SettingsPanel() {
     const [, redraw] = useState(0);
@@ -1539,6 +1916,42 @@ export function apply(ctx) {
           note ? h("span", { role: "status" }, note) : null,
         ),
         quietPicker,
+      );
+    } else if (engine.id === "tinyasr") {
+      const state = tiny.status();
+      const megabytes = Math.round(tinyTotalBytes() / 1e6);
+      const button = (label, onClick, variant) =>
+        h(ui?.Button ?? "button", { type: "button", onClick, ...(variant ? { variant } : {}) }, label);
+      const line =
+        state === "ready"
+          ? tiny.durable()
+            ? "The model is on this computer. Ready."
+            : "The model is loaded, but Buzz couldn’t save it. It stays until Buzz closes."
+          : state === "downloading"
+            ? `Downloading… ${Math.round(tiny.progress() * 100)}%`
+            : state === "checking"
+              ? "Checking…"
+              : state === "unavailable"
+                ? "This version of Buzz can’t download or run the model."
+                : "";
+      setup = h(
+        "div",
+        { key: "tinyasr", style: column },
+        h(
+          "p",
+          null,
+          "Runs TinyASR, a small open model from Telegram, inside Buzz. Nothing to install, no key, and your voice never leaves this computer. English.",
+        ),
+        h(
+          "div",
+          { style: { display: "flex", gap, alignItems: "center", flexWrap: "wrap" } },
+          state === "missing"
+            ? button(`Download model (${megabytes} MB)`, () => void tiny.download())
+            : null,
+          line ? h("span", { role: "status" }, line) : null,
+          state === "ready" ? button("Remove model", () => void tiny.remove(), "ghost") : null,
+        ),
+        tiny.problem() ? h("p", { role: "alert" }, tiny.problem()) : null,
       );
     } else {
       const modelInput = ui?.Input
@@ -1882,6 +2295,24 @@ export function apply(ctx) {
         needsKey(engine);
         return;
       }
+      if (engine.id === "tinyasr") {
+        await tiny.ready();
+        if (tiny.status() !== "ready") {
+          const busy = tiny.status() === "downloading";
+          say(
+            busy
+              ? "The model is still downloading. Try again in a moment."
+              : "Download the model first in Settings → Dictate.",
+          );
+          if (!busy)
+            void notices?.show({
+              title: "Dictate needs its model",
+              description: "Open Settings → Dictate and choose Download model.",
+            });
+          return;
+        }
+        if (run.current) return;
+      }
       setProblem("");
       setPreview("");
       const token = { phase: "starting", stop() {}, cancel() {} };
@@ -1914,6 +2345,8 @@ export function apply(ctx) {
           ? openPushSession({ request: (input) => ctx.host.request(input), hints })
           : undefined;
       prepared?.catch(() => undefined);
+      // The model loads while the person talks, so the text comes sooner.
+      if (engine.id === "tinyasr") tiny.warm();
       const began = Date.now();
       setSeconds(0);
       const clock = setInterval(() => {
@@ -1936,6 +2369,7 @@ export function apply(ctx) {
               localModel: settings.localModel,
               decode: decodeRecording,
               prepared,
+              tiny,
             })
           ).trim();
           if (text) deliver(text);

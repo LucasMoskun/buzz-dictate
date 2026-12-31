@@ -2,7 +2,7 @@
   "id": "cool.nilor.dictate",
   "name": "Dictate",
   "apiVersion": 1,
-  "description": "Talk, and your words are typed into the message box as text. Pick the engine: OpenAI, Groq, Google Gemini, Deepgram, or a model on your own computer.",
+  "description": "Talk, and your words are typed into the message box as text. Pick the engine: OpenAI, Groq, Google Gemini, Deepgram, or a model on your own computer, with or without installing anything.",
   "discovery": {
     "category": "messaging",
     "tags": [
@@ -14,7 +14,8 @@
       "https://api.openai.com",
       "https://api.groq.com",
       "https://generativelanguage.googleapis.com",
-      "https://api.deepgram.com"
+      "https://api.deepgram.com",
+      "https://raw.githubusercontent.com"
     ],
     "secrets": [
       {
